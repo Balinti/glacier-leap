@@ -1,0 +1,977 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Glacier Leap - Free HTML5 Game</title>
+  <meta name="description" content="Play Glacier Leap - Swipe to jump between frozen pillars, collecting hidden powerups on the way up.">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#0a1628">
+
+  <!-- Open Graph -->
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Glacier Leap - Free HTML5 Game">
+  <meta property="og:description" content="Play Glacier Leap - Swipe to jump between frozen pillars, collecting hidden powerups on the way up.">
+  <meta property="og:url" content="https://balinti.github.io/glacier-leap/">
+  <meta property="og:image" content="https://balinti.github.io/glacier-leap/preview.png">
+  <!-- Twitter Card -->
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Glacier Leap - Free HTML5 Game">
+  <meta name="twitter:description" content="Play Glacier Leap - Swipe to jump between frozen pillars, collecting hidden powerups on the way up.">
+  <meta name="twitter:image" content="https://balinti.github.io/glacier-leap/preview.png">
+
+  <!-- AdSense -->
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      background: #060e1e;
+      display: flex; align-items: center; justify-content: center;
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      overflow: hidden;
+      touch-action: none;
+    }
+    #game-wrap {
+      position: relative;
+      width: 100%;
+      max-width: 420px;
+      height: 100vh;
+      max-height: 750px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: pointer;
+    }
+    #seo-text {
+      position: absolute;
+      bottom: -9999px;
+      left: -9999px;
+      font-size: 10px;
+      color: transparent;
+      pointer-events: none;
+      user-select: none;
+    }
+  </style>
+</head>
+<body>
+<div id="game-wrap">
+  <canvas id="c"></canvas>
+  <div id="seo-text">
+    Glacier Leap is a free browser HTML5 hyper-casual game. Jump between icy frozen pillars, nail perfect landings, build combos, and survive as long as possible. Play on desktop or mobile instantly — no download required.
+  </div>
+</div>
+
+<script>
+(function() {
+'use strict';
+
+// ─── Canvas setup ─────────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const wrap = document.getElementById('game-wrap');
+
+let W, H, DPR;
+function resize() {
+  const rect = wrap.getBoundingClientRect();
+  W = rect.width;
+  H = rect.height;
+  DPR = window.devicePixelRatio || 1;
+  canvas.width = W * DPR;
+  canvas.height = H * DPR;
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+resize();
+window.addEventListener('resize', () => { resize(); if (state !== 'playing') render(); });
+
+// ─── Constants ────────────────────────────────────────────────────────────────
+const LS_KEY = 'glacierLeap_best';
+const BASE_SPEED = 140;       // px/s player slide speed
+const JUMP_VX = 320;          // horizontal velocity during jump
+const JUMP_VY = -620;         // initial vertical velocity
+const GRAVITY = 1800;         // px/s²
+const PILLAR_W_BASE = 80;
+const PILLAR_W_MIN = 34;
+const PERFECT_MARGIN = 0.18;  // fraction of pillar width for perfect zone
+const CRACK_DELAY_BASE = 900; // ms before crack starts
+const CRACK_DELAY_MIN = 340;
+const SHATTER_TIME = 480;     // ms for shatter animation
+const HUE_STEP = 18;
+const WIND_START_SCORE = 50;
+const THIN_START_SCORE = 25;
+const FREEZE_FRAME_MS = 65;
+
+// ─── State ────────────────────────────────────────────────────────────────────
+let state = 'start'; // start | playing | gameover
+let score, bestScore, combo, lastPerfect;
+let pillars, player, particles, shards, windStreaks, callouts;
+let hueBase, difficulty;
+let shakeTime, shakeAmt;
+let freezeUntil;
+let raf;
+let lastTime;
+let gameOverTimer;
+
+// ─── LocalStorage ─────────────────────────────────────────────────────────────
+function loadBest() {
+  try { return parseInt(localStorage.getItem(LS_KEY)) || 0; } catch(e) { return 0; }
+}
+function saveBest(v) {
+  try { localStorage.setItem(LS_KEY, v); } catch(e) {}
+}
+
+// ─── Math helpers ─────────────────────────────────────────────────────────────
+const lerp = (a, b, t) => a + (b - a) * t;
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const rng = (seed) => { // deterministic LCG
+  let s = seed;
+  return () => { s = (s * 1664525 + 1013904223) & 0xffffffff; return (s >>> 0) / 0xffffffff; };
+};
+
+// ─── Difficulty ───────────────────────────────────────────────────────────────
+function getDifficulty(sc) {
+  const t = clamp(sc / 80, 0, 1);
+  return {
+    speed: lerp(BASE_SPEED, BASE_SPEED * 2.6, Math.pow(t, 0.7)),
+    crackDelay: lerp(CRACK_DELAY_BASE, CRACK_DELAY_MIN, t),
+    perfectMargin: lerp(PERFECT_MARGIN, 0.09, t),
+    pillarW: sc > THIN_START_SCORE ? Math.max(PILLAR_W_MIN, PILLAR_W_BASE - (sc - THIN_START_SCORE) * 0.9) : PILLAR_W_BASE,
+    wind: sc > WIND_START_SCORE,
+    windStrength: clamp((sc - WIND_START_SCORE) / 40, 0, 1) * 80,
+  };
+}
+
+// ─── Pillar generation ────────────────────────────────────────────────────────
+let pillarSeed;
+function nextPillarX(prev, rngFn, d) {
+  const minGap = 90, maxGap = 160 + d.speed * 0.2;
+  return prev + minGap + rngFn() * (maxGap - minGap);
+}
+
+function makePillar(x, index, rngFn, d) {
+  const w = d.pillarW + rngFn() * 12;
+  const topY = H * 0.38 + (rngFn() - 0.5) * H * 0.28;
+  const shardCount = 1 + Math.floor(rngFn() * 2); // 1-2 shards per pillar
+  const shardPositions = [];
+  for (let i = 0; i < shardCount; i++) {
+    shardPositions.push({
+      ox: (rngFn() - 0.5) * (w * 0.6),
+      collected: false,
+    });
+  }
+  return {
+    x, w,
+    topY,
+    h: H - topY,
+    index,
+    crackProgress: 0,      // 0-1
+    crackStarted: false,
+    crackStartTime: 0,
+    shattered: false,
+    shatterTime: 0,
+    shards: shardPositions,
+    hue: (hueBase + index * HUE_STEP) % 360,
+    landed: false,
+  };
+}
+
+// ─── Player ───────────────────────────────────────────────────────────────────
+function makePlayer(x, y) {
+  return {
+    x, y,
+    vx: 0, vy: 0,
+    onGround: false,
+    pillarIndex: 0,
+    trail: [],
+    sliding: true,
+    dead: false,
+    w: 22, h: 28,
+  };
+}
+
+// ─── Init game ────────────────────────────────────────────────────────────────
+function initGame() {
+  score = 0;
+  combo = 1;
+  lastPerfect = false;
+  bestScore = loadBest();
+  pillarSeed = 12345 + Date.now() % 999983;
+  const rngFn = rng(pillarSeed);
+  hueBase = Math.floor(rngFn() * 360);
+  difficulty = getDifficulty(0);
+  shakeTime = 0; shakeAmt = 0;
+  freezeUntil = 0;
+  particles = [];
+  shards = [];
+  windStreaks = [];
+  callouts = [];
+  gameOverTimer = 0;
+
+  // Build initial set of pillars
+  pillars = [];
+  let curX = W * 0.18;
+  const rng1 = rng(pillarSeed);
+  for (let i = 0; i < 7; i++) {
+    const p = makePillar(curX, i, rng1, getDifficulty(i));
+    pillars.push(p);
+    curX = nextPillarX(curX + p.w, rng1, getDifficulty(i));
+  }
+
+  // Place player on first pillar
+  const first = pillars[0];
+  player = makePlayer(first.x + first.w * 0.5, first.topY - 1);
+  player.onGround = true;
+  player.pillarIndex = 0;
+
+  // Start sliding immediately
+  player.sliding = true;
+  player.vx = difficulty.speed;
+
+  state = 'playing';
+  lastTime = performance.now();
+}
+
+// ─── Input ────────────────────────────────────────────────────────────────────
+function onInput() {
+  if (state === 'start') { initGame(); return; }
+  if (state === 'gameover') {
+    if (gameOverTimer > 400) { initGame(); }
+    return;
+  }
+  if (state === 'playing') {
+    doJump();
+  }
+}
+
+canvas.addEventListener('pointerdown', (e) => { e.preventDefault(); onInput(); });
+document.addEventListener('keydown', (e) => {
+  if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); onInput(); }
+});
+
+// ─── Jump logic ───────────────────────────────────────────────────────────────
+function doJump() {
+  if (!player.onGround) return;
+  player.onGround = false;
+  player.sliding = false;
+  player.vy = JUMP_VY;
+  player.vx = JUMP_VX;
+  spawnJumpParticles();
+}
+
+// ─── Update ───────────────────────────────────────────────────────────────────
+function update(dt) {
+  difficulty = getDifficulty(score);
+  const now = performance.now();
+
+  // Wind streaks
+  if (difficulty.wind) {
+    if (Math.random() < 0.04) {
+      windStreaks.push({
+        x: W + 10, y: Math.random() * H * 0.8,
+        vx: -(600 + Math.random() * 200),
+        vy: (Math.random() - 0.5) * 20,
+        len: 40 + Math.random() * 80,
+        alpha: 0.15 + Math.random() * 0.2,
+        life: 1,
+      });
+    }
+    windStreaks.forEach(ws => {
+      ws.x += ws.vx * dt;
+      ws.y += ws.vy * dt;
+      ws.life -= dt * 1.5;
+    });
+    windStreaks = windStreaks.filter(ws => ws.life > 0 && ws.x > -200);
+  }
+
+  // Update player trail
+  player.trail.unshift({ x: player.x, y: player.y });
+  if (player.trail.length > 8) player.trail.pop();
+
+  if (player.onGround) {
+    // Slide on current pillar
+    const cur = pillars.find(p => p.index === player.pillarIndex);
+    if (cur) {
+      player.vx = difficulty.speed;
+      player.x += player.vx * dt;
+      player.y = cur.topY - 1;
+
+      // Wind pushes player slightly
+      if (difficulty.wind) {
+        player.x += difficulty.windStrength * dt * 0.3;
+      }
+
+      // Fell off right edge
+      if (player.x > cur.x + cur.w + 2) {
+        triggerGameOver();
+        return;
+      }
+
+      // Check shard collection
+      cur.shards.forEach(sh => {
+        if (!sh.collected) {
+          const sx = cur.x + sh.ox + cur.w * 0.5;
+          const sy = cur.topY - 16;
+          if (Math.abs(player.x - sx) < 20) {
+            sh.collected = true;
+            score += 3;
+            spawnShardCollect(sx, sy);
+          }
+        }
+      });
+    }
+  } else {
+    // Airborne
+    player.vy += GRAVITY * dt;
+    player.x += player.vx * dt;
+    player.y += player.vy * dt;
+
+    // Wind pushes player
+    if (difficulty.wind) {
+      player.vx -= difficulty.windStrength * dt * 0.6;
+    }
+
+    // Check landing on next pillar
+    const nextPillar = pillars.find(p => p.index === player.pillarIndex + 1 && !p.shattered);
+    if (nextPillar && player.vy > 0) {
+      const px = player.x - player.w * 0.5;
+      const pr = player.x + player.w * 0.5;
+      const py = player.y + player.h * 0.5;
+      if (py >= nextPillar.topY && py <= nextPillar.topY + 20 &&
+          px < nextPillar.x + nextPillar.w && pr > nextPillar.x) {
+        land(nextPillar);
+        return;
+      }
+    }
+
+    // Fell off screen
+    if (player.y > H + 60 || player.x < -40) {
+      triggerGameOver();
+      return;
+    }
+  }
+
+  // Update pillar cracks
+  pillars.forEach(p => {
+    if (p.landed && !p.crackStarted) {
+      p.crackStarted = true;
+      p.crackStartTime = now;
+    }
+    if (p.crackStarted && !p.shattered) {
+      const elapsed = now - p.crackStartTime;
+      p.crackProgress = clamp(elapsed / difficulty.crackDelay, 0, 1);
+      if (p.crackProgress >= 1) {
+        shatterPillar(p);
+      }
+    }
+  });
+
+  // Scroll: keep current pillar in view (camera follows player)
+  // We offset all pillars left when player moves right of center
+  const camTarget = W * 0.35;
+  const camDelta = player.x - camTarget;
+  if (camDelta > 0) {
+    player.x -= camDelta;
+    pillars.forEach(p => { p.x -= camDelta; });
+    particles.forEach(p => { p.x -= camDelta; });
+    shards.forEach(s => { s.x -= camDelta; });
+    windStreaks.forEach(ws => { ws.x -= camDelta; });
+    callouts.forEach(c => { c.x -= camDelta; });
+  }
+
+  // Generate more pillars ahead
+  const lastPillar = pillars[pillars.length - 1];
+  while (lastPillar && lastPillar.x < W + 300) {
+    const rng1 = rng(pillarSeed + pillars.length * 7919);
+    const d = getDifficulty(score + pillars.length);
+    const newX = nextPillarX(lastPillar.x + lastPillar.w, rng1, d);
+    pillars.push(makePillar(newX, lastPillar.index + 1, rng1, d));
+  }
+
+  // Remove off-screen pillars (but keep current and next)
+  pillars = pillars.filter(p => p.x > -300 || p.index >= player.pillarIndex);
+
+  // Update particles
+  particles.forEach(p => {
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vy += 400 * dt;
+    p.life -= dt * p.decay;
+    p.r = Math.max(0, p.r - dt * 4);
+  });
+  particles = particles.filter(p => p.life > 0);
+
+  // Update shards (physics debris)
+  shards.forEach(s => {
+    s.x += s.vx * dt;
+    s.y += s.vy * dt;
+    s.vy += 500 * dt;
+    s.rot += s.drot * dt;
+    s.life -= dt;
+    s.alpha = clamp(s.life / s.maxLife, 0, 1);
+  });
+  shards = shards.filter(s => s.life > 0);
+
+  // Update callouts
+  callouts.forEach(c => {
+    c.y -= 60 * dt;
+    c.life -= dt;
+    c.alpha = clamp(c.life / 0.8, 0, 1);
+  });
+  callouts = callouts.filter(c => c.life > 0);
+
+  // Shake decay
+  shakeTime -= dt;
+
+  // Game over timer
+  if (state === 'gameover') {
+    gameOverTimer += dt * 1000;
+  }
+}
+
+// ─── Land ─────────────────────────────────────────────────────────────────────
+function land(pillar) {
+  player.onGround = true;
+  player.vy = 0;
+  player.vx = difficulty.speed;
+  player.y = pillar.topY - 1;
+  player.pillarIndex = pillar.index;
+  pillar.landed = true;
+  score++;
+
+  // Perfect detection
+  const center = pillar.x + pillar.w * 0.5;
+  const margin = pillar.w * difficulty.perfectMargin;
+  const isPerfect = Math.abs(player.x - center) < margin;
+
+  if (isPerfect) {
+    combo = Math.min(combo + 1, 10);
+    score += combo - 1;
+    lastPerfect = true;
+    triggerFreezeFrame();
+    spawnPerfectSparkles(player.x, player.y);
+    triggerShake(3, 0.12);
+    addCallout('PERFECT x' + combo, player.x, player.y - 20, '#a8f0ff');
+  } else {
+    combo = 1;
+    lastPerfect = false;
+    triggerShake(2, 0.08);
+  }
+  spawnLandChips(player.x, player.y);
+  if (score > bestScore) { bestScore = score; saveBest(bestScore); }
+}
+
+// ─── Shatter ──────────────────────────────────────────────────────────────────
+function shatterPillar(p) {
+  p.shattered = true;
+  // Check if player was on it (should already be off due to auto-slide, but safety)
+  if (player.pillarIndex === p.index && player.onGround) {
+    triggerGameOver();
+    return;
+  }
+  // Spawn shard debris
+  const count = 12 + Math.floor(Math.random() * 8);
+  for (let i = 0; i < count; i++) {
+    const sx = p.x + Math.random() * p.w;
+    const sy = p.topY + Math.random() * 40;
+    shards.push({
+      x: sx, y: sy,
+      vx: (Math.random() - 0.5) * 180,
+      vy: -100 - Math.random() * 200,
+      rot: Math.random() * Math.PI * 2,
+      drot: (Math.random() - 0.5) * 8,
+      w: 4 + Math.random() * 10,
+      h: 3 + Math.random() * 7,
+      alpha: 1, life: 0.8 + Math.random() * 0.6,
+      maxLife: 0.8 + Math.random() * 0.6,
+      hue: p.hue,
+    });
+  }
+}
+
+// ─── Game Over ────────────────────────────────────────────────────────────────
+function triggerGameOver() {
+  if (state !== 'playing') return;
+  player.dead = true;
+  player.onGround = false;
+  player.vy = -300;
+  triggerShake(12, 0.45);
+  state = 'gameover';
+  gameOverTimer = 0;
+  if (score > bestScore) { bestScore = score; saveBest(bestScore); }
+}
+
+// ─── Effects ──────────────────────────────────────────────────────────────────
+function triggerShake(amt, time) {
+  shakeAmt = Math.max(shakeAmt, amt);
+  shakeTime = Math.max(shakeTime, time);
+}
+
+function triggerFreezeFrame() {
+  freezeUntil = performance.now() + FREEZE_FRAME_MS;
+}
+
+function spawnLandChips(x, y) {
+  for (let i = 0; i < 8; i++) {
+    const angle = Math.PI + (Math.random() - 0.5) * Math.PI;
+    const speed = 60 + Math.random() * 120;
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed - 60,
+      r: 2 + Math.random() * 3,
+      life: 0.6 + Math.random() * 0.3,
+      decay: 2,
+      hue: hueBase, sat: '70%', lit: '80%', alpha: 0.9,
+    });
+  }
+}
+
+function spawnPerfectSparkles(x, y) {
+  for (let i = 0; i < 16; i++) {
+    const angle = (i / 16) * Math.PI * 2;
+    const speed = 90 + Math.random() * 80;
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed,
+      r: 3 + Math.random() * 3,
+      life: 0.7 + Math.random() * 0.3,
+      decay: 1.5,
+      hue: 190, sat: '100%', lit: '85%', alpha: 1,
+    });
+  }
+}
+
+function spawnJumpParticles() {
+  for (let i = 0; i < 5; i++) {
+    particles.push({
+      x: player.x, y: player.y + player.h * 0.5,
+      vx: (Math.random() - 0.5) * 80,
+      vy: 40 + Math.random() * 60,
+      r: 2 + Math.random() * 2,
+      life: 0.4 + Math.random() * 0.2,
+      decay: 3,
+      hue: 200, sat: '60%', lit: '90%', alpha: 0.7,
+    });
+  }
+}
+
+function spawnShardCollect(x, y) {
+  for (let i = 0; i < 10; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const speed = 50 + Math.random() * 100;
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed - 40,
+      r: 2 + Math.random() * 3,
+      life: 0.5 + Math.random() * 0.3,
+      decay: 2.5,
+      hue: 55, sat: '100%', lit: '75%', alpha: 1,
+    });
+  }
+}
+
+function addCallout(text, x, y, color) {
+  callouts.push({ text, x, y, color, life: 0.9, alpha: 1 });
+}
+
+// ─── Render ───────────────────────────────────────────────────────────────────
+function render() {
+  ctx.clearRect(0, 0, W, H);
+
+  // Background gradient
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, '#060e1e');
+  bg.addColorStop(1, '#0d2040');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  // Stars
+  ctx.save();
+  const starRng = rng(42);
+  for (let i = 0; i < 55; i++) {
+    const sx = starRng() * W;
+    const sy = starRng() * H * 0.7;
+    const sr = 0.5 + starRng() * 1.2;
+    const sa = 0.3 + starRng() * 0.5;
+    ctx.globalAlpha = sa;
+    ctx.fillStyle = '#c8e8ff';
+    ctx.beginPath(); ctx.arc(sx, sy, sr, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+
+  // Apply camera shake
+  let sx = 0, sy = 0;
+  if (shakeTime > 0) {
+    const intensity = (shakeTime / 0.45) * shakeAmt;
+    sx = (Math.random() - 0.5) * intensity * 2;
+    sy = (Math.random() - 0.5) * intensity * 2;
+  }
+  ctx.save();
+  ctx.translate(sx, sy);
+
+  // Wind streaks
+  windStreaks.forEach(ws => {
+    ctx.save();
+    ctx.globalAlpha = ws.alpha * ws.life;
+    ctx.strokeStyle = 'rgba(180,220,255,1)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(ws.x, ws.y);
+    ctx.lineTo(ws.x + ws.len, ws.y);
+    ctx.stroke();
+    ctx.restore();
+  });
+
+  // Pillars
+  pillars.forEach(p => {
+    if (p.shattered) {
+      // Shattered pillars fade out
+      return;
+    }
+    const hue = p.hue;
+    ctx.save();
+
+    // Pillar body with ice effect
+    const grad = ctx.createLinearGradient(p.x, p.topY, p.x + p.w, p.topY);
+    grad.addColorStop(0, `hsla(${hue},65%,35%,0.95)`);
+    grad.addColorStop(0.4, `hsla(${hue},55%,55%,0.95)`);
+    grad.addColorStop(0.7, `hsla(${hue},65%,40%,0.95)`);
+    grad.addColorStop(1, `hsla(${hue},60%,28%,0.95)`);
+    ctx.fillStyle = grad;
+
+    // Crack effect: jagged alpha
+    if (p.crackProgress > 0) {
+      ctx.globalAlpha = 1 - p.crackProgress * 0.5;
+    }
+
+    ctx.beginPath();
+    ctx.rect(p.x, p.topY, p.w, p.h);
+    ctx.fill();
+
+    // Top edge highlight
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = `hsla(${hue},80%,80%,0.7)`;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.topY);
+    ctx.lineTo(p.x + p.w, p.topY);
+    ctx.stroke();
+
+    // Draw crack lines
+    if (p.crackProgress > 0) {
+      const cp = p.crackProgress;
+      ctx.globalAlpha = cp * 0.85;
+      ctx.strokeStyle = `hsla(${hue},20%,90%,1)`;
+      ctx.lineWidth = 1;
+      // Deterministic crack using pillar index as seed
+      const cr = rng(p.index * 31337);
+      const crackCount = 3 + Math.floor(cp * 4);
+      for (let i = 0; i < crackCount; i++) {
+        const cx = p.x + cr() * p.w;
+        const cy = p.topY + cr() * 30;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        const pts = 2 + Math.floor(cp * 3);
+        let lx = cx, ly = cy;
+        for (let j = 0; j < pts; j++) {
+          lx += (cr() - 0.5) * 18;
+          ly += 6 + cr() * 14;
+          ctx.lineTo(lx, ly);
+        }
+        ctx.stroke();
+      }
+    }
+
+    // Ice shards on pillar (collectibles)
+    ctx.globalAlpha = 1;
+    p.shards.forEach(sh => {
+      if (sh.collected) return;
+      const shx = p.x + p.w * 0.5 + sh.ox;
+      const shy = p.topY - 8;
+      ctx.save();
+      ctx.translate(shx, shy);
+      const shimmer = 0.7 + 0.3 * Math.sin(performance.now() * 0.003 + p.index);
+      ctx.globalAlpha = shimmer;
+      ctx.fillStyle = '#a8f0ff';
+      ctx.beginPath();
+      ctx.moveTo(0, -10);
+      ctx.lineTo(5, 0);
+      ctx.lineTo(0, 6);
+      ctx.lineTo(-5, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = '#e0f8ff';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.restore();
+    });
+
+    // Perfect zone indicator (subtle)
+    const margin = p.w * difficulty.perfectMargin;
+    ctx.globalAlpha = 0.15;
+    ctx.fillStyle = '#a8f0ff';
+    ctx.fillRect(p.x + p.w * 0.5 - margin, p.topY - 3, margin * 2, 4);
+
+    ctx.restore();
+  });
+
+  // Shard debris
+  shards.forEach(s => {
+    ctx.save();
+    ctx.globalAlpha = s.alpha;
+    ctx.translate(s.x, s.y);
+    ctx.rotate(s.rot);
+    ctx.fillStyle = `hsla(${s.hue},50%,70%,1)`;
+    ctx.fillRect(-s.w * 0.5, -s.h * 0.5, s.w, s.h);
+    ctx.restore();
+  });
+
+  // Particles
+  particles.forEach(p => {
+    ctx.save();
+    ctx.globalAlpha = p.life * p.alpha;
+    ctx.fillStyle = `hsla(${p.hue},${p.sat},${p.lit},1)`;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, Math.max(0.1, p.r), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  });
+
+  // Player trail
+  player.trail.forEach((pt, i) => {
+    const alpha = (1 - i / player.trail.length) * 0.25;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = '#b0e8ff';
+    const tr = lerp(player.w * 0.5, 1, i / player.trail.length);
+    ctx.beginPath();
+    ctx.ellipse(pt.x, pt.y + player.h * 0.1, tr, tr * 0.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  });
+
+  // Player
+  if (!player.dead || (performance.now() % 200) < 150) {
+    ctx.save();
+    const px = player.x - player.w * 0.5;
+    const py = player.y - player.h * 0.5;
+
+    // Body gradient
+    const pg = ctx.createLinearGradient(px, py, px + player.w, py + player.h);
+    pg.addColorStop(0, '#c0eeff');
+    pg.addColorStop(1, '#4aa8d8');
+    ctx.fillStyle = pg;
+
+    // Squash/stretch based on vy
+    const squash = player.onGround ? 1.15 : clamp(1 + player.vy / 900, 0.7, 1.3);
+    const stretch = player.onGround ? 0.85 : clamp(1 - player.vy / 1800, 0.85, 1.2);
+
+    ctx.translate(player.x, player.y);
+    ctx.scale(stretch, squash);
+    ctx.translate(-player.x, -player.y);
+
+    // Rounded body
+    ctx.beginPath();
+    const bx = px, by = py, bw = player.w, bh = player.h;
+    const r = 5;
+    ctx.moveTo(bx + r, by);
+    ctx.lineTo(bx + bw - r, by);
+    ctx.quadraticCurveTo(bx + bw, by, bx + bw, by + r);
+    ctx.lineTo(bx + bw, by + bh - r);
+    ctx.quadraticCurveTo(bx + bw, by + bh, bx + bw - r, by + bh);
+    ctx.lineTo(bx + r, by + bh);
+    ctx.quadraticCurveTo(bx, by + bh, bx, by + bh - r);
+    ctx.lineTo(bx, by + r);
+    ctx.quadraticCurveTo(bx, by, bx + r, by);
+    ctx.closePath();
+    ctx.fill();
+
+    // Eyes
+    ctx.fillStyle = '#0a2040';
+    ctx.beginPath();
+    ctx.arc(player.x + 5, player.y - player.h * 0.1, 3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'white';
+    ctx.beginPath();
+    ctx.arc(player.x + 6, player.y - player.h * 0.1 - 1, 1, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  // Callouts
+  callouts.forEach(c => {
+    ctx.save();
+    ctx.globalAlpha = c.alpha;
+    ctx.font = 'bold 14px "Segoe UI", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.shadowColor = 'rgba(0,0,0,0.8)';
+    ctx.shadowBlur = 6;
+    ctx.fillStyle = c.color;
+    ctx.fillText(c.text, c.x, c.y);
+    ctx.restore();
+  });
+
+  ctx.restore(); // end shake
+
+  // HUD
+  if (state === 'playing') {
+    drawHUD();
+  }
+
+  if (state === 'start') {
+    drawStartScreen();
+  }
+
+  if (state === 'gameover') {
+    drawGameOver();
+  }
+}
+
+function drawHUD() {
+  ctx.save();
+  // Score
+  ctx.font = 'bold 26px "Segoe UI", system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  ctx.fillStyle = 'rgba(255,255,255,0.95)';
+  ctx.shadowColor = 'rgba(0,0,0,0.7)';
+  ctx.shadowBlur = 8;
+  ctx.fillText(score, W * 0.5, 18);
+
+  // Combo
+  if (combo > 1) {
+    ctx.font = 'bold 14px "Segoe UI", system-ui, sans-serif';
+    ctx.fillStyle = '#a8f0ff';
+    ctx.shadowBlur = 6;
+    ctx.fillText('x' + combo + ' COMBO', W * 0.5, 50);
+  }
+  ctx.restore();
+}
+
+function drawStartScreen() {
+  // Semi-transparent overlay
+  ctx.save();
+  ctx.fillStyle = 'rgba(6,14,30,0.6)';
+  ctx.fillRect(0, 0, W, H);
+
+  // Title
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  ctx.font = 'bold 42px "Segoe UI", system-ui, sans-serif';
+  ctx.fillStyle = '#e0f4ff';
+  ctx.shadowColor = '#4ac8ff';
+  ctx.shadowBlur = 20;
+  ctx.fillText('GLACIER', W * 0.5, H * 0.38);
+  ctx.shadowColor = '#80d8ff';
+  ctx.fillText('LEAP', W * 0.5, H * 0.38 + 52);
+
+  // Subtitle
+  ctx.shadowBlur = 0;
+  ctx.font = '15px "Segoe UI", system-ui, sans-serif';
+  ctx.fillStyle = 'rgba(180,220,255,0.8)';
+  ctx.fillText('Crack & Combo', W * 0.5, H * 0.38 + 96);
+
+  // Tap to start
+  const pulse = 0.7 + 0.3 * Math.sin(performance.now() * 0.003);
+  ctx.globalAlpha = pulse;
+  ctx.font = 'bold 18px "Segoe UI", system-ui, sans-serif';
+  ctx.fillStyle = '#a8f0ff';
+  ctx.shadowColor = '#a8f0ff';
+  ctx.shadowBlur = 10;
+  ctx.fillText('Tap to Start', W * 0.5, H * 0.65);
+
+  // Best score
+  ctx.globalAlpha = 0.7;
+  ctx.shadowBlur = 0;
+  ctx.font = '13px "Segoe UI", system-ui, sans-serif';
+  ctx.fillStyle = 'rgba(180,220,255,0.8)';
+  const best = loadBest();
+  if (best > 0) ctx.fillText('Best: ' + best, W * 0.5, H * 0.72);
+
+  ctx.restore();
+}
+
+function drawGameOver() {
+  ctx.save();
+  const t = clamp(gameOverTimer / 600, 0, 1);
+  ctx.fillStyle = `rgba(6,14,30,${0.75 * t})`;
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.globalAlpha = t;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  ctx.font = 'bold 32px "Segoe UI", system-ui, sans-serif';
+  ctx.fillStyle = '#e0f4ff';
+  ctx.shadowColor = '#ff6060';
+  ctx.shadowBlur = 16;
+  ctx.fillText('GAME OVER', W * 0.5, H * 0.36);
+
+  ctx.shadowBlur = 0;
+  ctx.font = 'bold 48px "Segoe UI", system-ui, sans-serif';
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText(score, W * 0.5, H * 0.48);
+
+  ctx.font = '16px "Segoe UI", system-ui, sans-serif';
+  ctx.fillStyle = 'rgba(180,220,255,0.85)';
+  ctx.fillText('Best: ' + bestScore, W * 0.5, H * 0.56);
+
+  if (gameOverTimer > 400) {
+    const pulse = 0.7 + 0.3 * Math.sin(performance.now() * 0.004);
+    ctx.globalAlpha = t * pulse;
+    ctx.font = 'bold 17px "Segoe UI", system-ui, sans-serif';
+    ctx.fillStyle = '#a8f0ff';
+    ctx.shadowColor = '#a8f0ff';
+    ctx.shadowBlur = 10;
+    ctx.fillText('Tap to Retry', W * 0.5, H * 0.65);
+  }
+
+  ctx.restore();
+}
+
+// ─── Game loop ────────────────────────────────────────────────────────────────
+function loop(now) {
+  raf = requestAnimationFrame(loop);
+
+  // Freeze frame
+  if (now < freezeUntil) {
+    render();
+    return;
+  }
+
+  const dt = Math.min((now - lastTime) / 1000, 0.05);
+  lastTime = now;
+
+  if (state === 'playing' || state === 'gameover') {
+    update(dt);
+  }
+  render();
+}
+
+// ─── Boot ─────────────────────────────────────────────────────────────────────
+function boot() {
+  bestScore = loadBest();
+  // Idle render for start screen
+  lastTime = performance.now();
+  raf = requestAnimationFrame(loop);
+}
+
+boot();
+
+})();
+</script>
+</body>
+</html>
